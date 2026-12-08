@@ -1,0 +1,136 @@
+name: tests
+
+on:
+  pull_request:
+    branches: ["20.0*"]
+  push:
+    branches: ["20.0"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: pylint + flake8
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install flake8 pylint pylint-odoo
+      - name: Path modul allowlist (.fork/keep.txt)
+        run: |
+          sed 's#^base$#odoo/addons/base#; t; s#^#addons/#' .fork/keep.txt \
+            | tr '\n' ' ' > /tmp/paths
+          cat /tmp/paths
+      # Lapis 1 — seluruh allowlist, aturan error nyata (kode upstream tidak dihukum gaya)
+      - name: flake8 (error nyata, seluruh allowlist)
+        run: flake8 --select=E9,F63,F7,F82 $(cat /tmp/paths)
+      # Lapis 2 — berkas .py yang diubah commit/PR ini, gaya OCA penuh
+      - name: Berkas .py yang berubah
+        run: |
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE=$(git rev-parse HEAD~1)
+          fi
+          echo "pembanding: $BASE"
+          git diff --name-only --diff-filter=ACMR "$BASE" HEAD -- '*.py' > /tmp/changed
+          cat /tmp/changed
+      - name: flake8 + pylint-odoo gaya OCA (berkas berubah)
+        run: |
+          [ -s /tmp/changed ] || { echo "tidak ada .py berubah"; exit 0; }
+          flake8 --max-line-length=88 --extend-ignore=E203,W503 $(cat /tmp/changed)
+          pylint --load-plugins=pylint_odoo --valid-odoo-versions=20.0 $(cat /tmp/changed)
+
+  test:
+    name: unittest + tour
+    runs-on: ubuntu-24.04
+    container: ghcr.io/oca/oca-ci/py3.12-odoo20.0:latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: odoo
+          POSTGRES_PASSWORD: odoo
+          POSTGRES_DB: odoo
+        options: >-
+          --health-cmd pg_isready --health-interval 10s
+          --health-timeout 5s --health-retries 5
+    env:
+      PGHOST: postgres
+      PGUSER: odoo
+      PGPASSWORD: odoo
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ganti Odoo bawaan image dengan checkout fork
+        run: |
+          pip install -r requirements.txt
+          pip install --no-deps -e .
+          python -c "import odoo, os; p=os.path.realpath(odoo.__file__); print(p); assert p.startswith(os.path.realpath('.')), 'odoo bukan dari checkout fork'"
+      - name: Instal allowlist + jalankan unittest & tour
+        run: |
+          MODULES=$(paste -sd, .fork/keep.txt)
+          ./odoo-bin -d test --db_host=postgres --db_user=odoo --db_password=odoo \
+            --addons-path=addons,odoo/addons -i "$MODULES" \
+            --test-enable --stop-after-init --log-level=test 2>&1 | tee odoo.log
+          test "${PIPESTATUS[0]}" -eq 0
+        shell: bash
+      - name: Gerbang log + jumlah modul terinstal (sinyal kedua)
+        shell: bash
+        run: |
+          ERR=$(grep -cE ' (ERROR|CRITICAL) ' odoo.log || true)
+          WANT=$(grep -c . .fork/keep.txt)
+          GOT=$(psql -d test -tAc "select count(*) from ir_module_module where state='installed'")
+          echo "ERROR/CRITICAL=$ERR installed=$GOT diminta=$WANT"
+          [ "$ERR" -eq 0 ] && [ "$GOT" -eq "$WANT" ]
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: odoo-log
+          path: odoo.log
+
+  notify:
+    name: notifikasi Telegram
+    needs: [lint, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Kirim hasil run ke Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_CODE_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.head_ref || github.ref_name }}
+          SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.parse, urllib.request
+          e = os.environ
+          ic = lambda r: {"success": "✅", "failure": "❌", "cancelled": "⚪"}.get(r, "⚠️")
+          ok = e["LINT"] == "success" and e["TEST"] == "success"
+          text = (
+              f"{'✅' if ok else '❌'} <b>CI {e['REPO']}</b>\n"
+              f"Branch: <code>{e['REF']}</code> · {e['EVENT']} · {e['ACTOR']}\n"
+              f"Commit: <code>{e['SHA'][:7]}</code>\n"
+              f"{ic(e['LINT'])} pylint + flake8\n"
+              f"{ic(e['TEST'])} unittest + tour\n"
+              f"<a href=\"{e['RUN_URL']}\">Lihat run</a>"
+          )
+          data = urllib.parse.urlencode({"chat_id": e["TELEGRAM_CHAT_ID"], "text": text,
+                                         "parse_mode": "HTML",
+                                         "disable_web_page_preview": "true"}).encode()
+          url = f"https://api.telegram.org/bot{e['TELEGRAM_BOT_TOKEN']}/sendMessage"
+          res = json.load(urllib.request.urlopen(url, data=data, timeout=30))
+          print("ok=", res.get("ok"), "message_id=", res.get("result", {}).get("message_id"))
+          raise SystemExit(0 if res.get("ok") else 1)
+          PY
