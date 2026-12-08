@@ -21,8 +21,16 @@ from odoo.tools.mimetypes import guess_mimetype
 from ..models.ir_attachment import SUPPORTED_IMAGE_MIMETYPES
 from ..tools import search_icons
 from .svg_utils import get_shape_svg, make_shaped_image, update_svg_colors
-from odoo.addons.iap.tools import iap_tools
-from odoo.addons.mail.tools import link_preview
+# fix(fork): iap dan mail dipangkas di fork ini; fitur AI/terjemahan dan pratinjau tautan
+# tidak tersedia, tetapi editor tetap dapat dimuat.
+try:
+    from odoo.addons.iap.tools import iap_tools
+except ImportError:
+    iap_tools = None
+try:
+    from odoo.addons.mail.tools import link_preview
+except ImportError:
+    link_preview = None
 from odoo.addons.web.icons import ICONS
 
 DEFAULT_LIBRARY_ENDPOINT = 'https://media-api.odoo.com'
