@@ -13,8 +13,13 @@ concurrency:
 
 jobs:
   lint:
-    name: pylint + flake8
+    name: ruff + pylint-odoo (standar OCA 20.0)
     runs-on: ubuntu-24.04
+    env:
+      # konfigurasi = OCA/server-tools@20.0 (template v1.49); author diganti SSI
+      RUFF_CFG: .fork/lint/ruff.toml
+      PYLINTRC: .fork/lint/pylintrc
+      PYLINTRC_MANDATORY: .fork/lint/pylintrc-mandatory
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,30 +27,56 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install flake8 pylint pylint-odoo
+      - run: pip install ruff==0.16.8 pylint-odoo==10.0.11
       - name: Path modul allowlist (.fork/keep.txt)
         run: |
           sed 's#^base$#odoo/addons/base#; t; s#^#addons/#' .fork/keep.txt \
             | tr '\n' ' ' > /tmp/paths
           cat /tmp/paths
-      # Lapis 1 — seluruh allowlist, aturan error nyata (kode upstream tidak dihukum gaya)
-      - name: flake8 (error nyata, seluruh allowlist)
-        run: flake8 --select=E9,F63,F7,F82 $(cat /tmp/paths)
-      # Lapis 2 — berkas .py yang diubah commit/PR ini, gaya OCA penuh
-      - name: Berkas .py yang berubah
+      # Lapis 1 — seluruh allowlist: error fatal saja (menggagalkan)
+      - name: ruff error fatal (E9/F63/F7/F82, seluruh allowlist)
+        run: ruff check --no-fix --isolated --select E9,F63,F7,F82 $(cat /tmp/paths)
+      # Lapis 1b — seluruh allowlist: standar OCA 20.0, dilaporkan saja (tidak menggagalkan)
+      - name: Laporan standar OCA 20.0 seluruh allowlist (informasi)
+        shell: bash
+        run: |
+          P=$(cat /tmp/paths)
+          RC=$(ruff check --no-fix --config "$RUFF_CFG" --output-format concise $P 2>/dev/null | grep -cE ':[0-9]+:[0-9]+: ' || true)
+          RF=$(ruff format --check --config "$RUFF_CFG" $P 2>/dev/null | grep -oE '^[0-9]+ files? would be reformatted' | grep -oE '^[0-9]+' || echo 0)
+          PM=$(pylint --rcfile="$PYLINTRC_MANDATORY" --output-format=parseable $P 2>/dev/null | grep -cE '\.py:[0-9]+: \[' || true)
+          {
+            echo "### Standar OCA 20.0 — seluruh allowlist (informasi, tidak menggagalkan)"
+            echo "| Pemeriksaan | Temuan |"
+            echo "|---|---|"
+            echo "| ruff check | $RC |"
+            echo "| ruff format (berkas) | $RF |"
+            echo "| pylint-odoo mandatory | $PM |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # Lapis 2 — berkas .py MILIK KITA (tidak ada di upstream) yang berubah: standar OCA 20.0 penuh (menggagalkan)
+      - name: Berkas .py milik fork yang berubah
         run: |
           BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
           if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             BASE=$(git rev-parse HEAD~1)
           fi
           echo "pembanding: $BASE"
-          git diff --name-only --diff-filter=ACMR "$BASE" HEAD -- '*.py' > /tmp/changed
+          # berkas yang ADA di upstream (.fork/upstream-commit) milik upstream — termasuk yang
+          # disunting fix(fork) — hanya kena lapis 1; gaya OCA penuh untuk berkas milik fork
+          UP=$(cat .fork/upstream-commit)
+          git diff --name-only --diff-filter=ACMR "$BASE" HEAD -- '*.py' \
+            | while read -r f; do git cat-file -e "$UP:$f" 2>/dev/null || echo "$f"; done > /tmp/changed
           cat /tmp/changed
-      - name: flake8 + pylint-odoo gaya OCA (berkas berubah)
+      - name: ruff + pylint-odoo standar OCA 20.0 (berkas milik fork)
+        shell: bash
         run: |
-          [ -s /tmp/changed ] || { echo "tidak ada .py berubah"; exit 0; }
-          flake8 --max-line-length=88 --extend-ignore=E203,W503 $(cat /tmp/changed)
-          pylint --load-plugins=pylint_odoo --valid-odoo-versions=20.0 $(cat /tmp/changed)
+          [ -s /tmp/changed ] || { echo "tidak ada .py milik fork yang berubah"; exit 0; }
+          F=$(cat /tmp/changed)
+          rc=0
+          ruff check --no-fix --config "$RUFF_CFG" $F || rc=1
+          ruff format --check --config "$RUFF_CFG" $F || rc=1
+          pylint --rcfile="$PYLINTRC_MANDATORY" $F || rc=1
+          pylint --rcfile="$PYLINTRC" --exit-zero $F
+          exit $rc
 
   test:
     name: unittest + tour
@@ -134,7 +165,7 @@ jobs:
               f"{'✅' if ok else '❌'} <b>CI {e['REPO']}</b>\n"
               f"Branch: <code>{e['REF']}</code> · {e['EVENT']} · {e['ACTOR']}\n"
               f"Commit: <code>{e['SHA'][:7]}</code>\n"
-              f"{ic(e['LINT'])} pylint + flake8\n"
+              f"{ic(e['LINT'])} ruff + pylint-odoo (OCA 20.0)\n"
               f"{ic(e['TEST'])} unittest + tour\n"
               f"<a href=\"{e['RUN_URL']}\">Lihat run</a>"
           )
