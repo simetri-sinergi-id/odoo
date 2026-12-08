@@ -71,7 +71,9 @@ jobs:
         run: |
           pip install -r requirements.txt
           pip install --no-deps -e .
-          python -c "import odoo, os; p=os.path.realpath(odoo.__file__); print(p); assert p.startswith(os.path.realpath('.')), 'odoo bukan dari checkout fork'"
+          # odoo 20.0 = namespace package (tanpa __init__.py): odoo.__file__ None,
+          # jadi cek odoo.__path__ + odoo.release dari luar checkout
+          cd /tmp && python -c "import os, odoo, odoo.release as r; root=os.path.realpath(os.environ['GITHUB_WORKSPACE']); ps=[os.path.realpath(x) for x in odoo.__path__]+[os.path.realpath(r.__file__)]; print(ps); assert all(x.startswith(root) for x in ps), 'odoo bukan dari checkout fork'"
       - name: Instal allowlist + jalankan unittest & tour
         run: |
           MODULES=$(paste -sd, .fork/keep.txt)
