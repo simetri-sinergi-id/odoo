@@ -74,6 +74,16 @@ jobs:
           # odoo 20.0 = namespace package (tanpa __init__.py): odoo.__file__ None,
           # jadi cek odoo.__path__ + odoo.release dari luar checkout
           cd /tmp && python -c "import os, odoo, odoo.release as r; root=os.path.realpath(os.environ['GITHUB_WORKSPACE']); ps=[os.path.realpath(x) for x in odoo.__path__]+[os.path.realpath(r.__file__)]; print(ps); assert all(x.startswith(root) for x in ps), 'odoo bukan dari checkout fork'"
+      - name: Kecualikan test yang mengimpor modul terpangkas (.fork/test-exclude.txt)
+        shell: bash
+        run: |
+          [ -f .fork/test-exclude.txt ] || exit 0
+          grep -vE '^[[:space:]]*(#|$)' .fork/test-exclude.txt | while IFS=: read -r dir mod; do
+            f="$dir/__init__.py"
+            grep -qE "^from \. import ${mod}$" "$f" || { echo "tidak ditemukan: $mod di $f"; exit 1; }
+            sed -i "/^from \. import ${mod}$/d" "$f"
+            echo "dikecualikan: $f -> $mod"
+          done
       - name: Instal allowlist + jalankan unittest & tour
         run: |
           MODULES=$(paste -sd, .fork/keep.txt)

@@ -1,0 +1,3 @@
+# Test yang dikecualikan CI karena mengimpor modul terpangkas.
+# Format: <direktori tests>:<nama submodul test>. Baris tak ditemukan = CI gagal.
+addons/html_editor/tests:test_controller
