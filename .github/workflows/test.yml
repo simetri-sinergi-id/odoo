@@ -98,9 +98,24 @@ jobs:
       PGPASSWORD: odoo
     steps:
       - uses: actions/checkout@v4
+      # Chrome + font disamakan dengan runbot Odoo (odoo/runbot runbot/data/dockerfile_data.xml):
+      # Chrome for Testing 139 bawaan image menggagalkan test hoot tanggal (U+202F) & lebar kolom
+      - name: Chrome 155 + font runbot
+        env:
+          CHROME_VER: 155.0.8059.84-1
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends fonts-freefont-ttf fonts-noto-cjk gsfonts xfonts-75dpi wget
+          fc-cache -f
+          wget -q -O /tmp/chrome.deb "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_${CHROME_VER}_amd64.deb"
+          apt-get install -y -qq --no-install-recommends /tmp/chrome.deb
+          google-chrome --version | grep -F "${CHROME_VER%-1}"
       - name: Ganti Odoo bawaan image dengan checkout fork
         run: |
           pip install -r requirements.txt
+          # backend renderPM reportlab: requirements.txt hanya memasangnya untuk win32
+          # (di Ubuntu datang dari paket deb); dibutuhkan widget barcode base (test_render_barcode)
+          pip install rl-renderPM==4.0.3
           pip install --no-deps -e .
           # odoo 20.0 = namespace package (tanpa __init__.py): odoo.__file__ None,
           # jadi cek odoo.__path__ + odoo.release dari luar checkout
