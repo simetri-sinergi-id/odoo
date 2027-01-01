@@ -6,6 +6,11 @@ on:
   push:
     branches: ["20.0"]
   workflow_dispatch:
+    inputs:
+      test_modules:
+        description: "kosong = hanya modul allowlist yang berubah; all = seluruh allowlist"
+        required: false
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -98,6 +103,8 @@ jobs:
       PGPASSWORD: odoo
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       # Chrome + font disamakan dengan runbot Odoo (odoo/runbot runbot/data/dockerfile_data.xml):
       # Chrome for Testing 139 bawaan image menggagalkan test hoot tanggal (U+202F) & lebar kolom
       - name: Chrome 155 + font runbot
@@ -117,17 +124,51 @@ jobs:
           # (di Ubuntu datang dari paket deb); dibutuhkan widget barcode base (test_render_barcode)
           pip install rl-renderPM==4.0.3
           pip install --no-deps -e .
+          # pustaka test YAML (pin = kolom yaml_test seri 20.0); test-requirements.txt
+          # menjadi penjaga versi
+          pip install "git+https://github.com/andhit-r/odoo-yaml-test.git@20.0-v0.5.2#egg=odoo-yaml-test"
+          pip install -r test-requirements.txt
           # odoo 20.0 = namespace package (tanpa __init__.py): odoo.__file__ None,
           # jadi cek odoo.__path__ + odoo.release dari luar checkout
           cd /tmp && python -c "import os, odoo, odoo.release as r; root=os.path.realpath(os.environ['GITHUB_WORKSPACE']); ps=[os.path.realpath(x) for x in odoo.__path__]+[os.path.realpath(r.__file__)]; print(ps); assert all(x.startswith(root) for x in ps), 'odoo bukan dari checkout fork'"
-      - name: Instal allowlist + jalankan unittest & tour
+          python -c "import odoo_yaml_test; print('import odoo_yaml_test OK')"
+      # Instal selalu seluruh allowlist; test hanya untuk modul yang berbeda dari upstream
+      # pada rentang run ini (.fork/ci/changed-modules.sh)
+      - name: Instal allowlist + jalankan unittest & tour modul berubah
+        shell: bash
+        env:
+          # pembanding sama dengan job lint
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TEST_MODULES: ${{ inputs.test_modules }}
         run: |
           MODULES=$(paste -sd, .fork/keep.txt)
+          TEST_ARGS=()
+          case "$TEST_MODULES" in
+            all)
+              TEST_ARGS=(--test-enable)
+              ;;
+            "")
+              git config --global --add safe.directory "$GITHUB_WORKSPACE"
+              BASE="$BASE_SHA"
+              if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+                BASE=$(git rev-parse HEAD~1)
+              fi
+              CHANGED=$(bash .fork/ci/changed-modules.sh "$BASE" HEAD)
+              echo "pembanding: $BASE; modul berubah: ${CHANGED:-(nihil)}"
+              if [ -n "$CHANGED" ]; then
+                TEST_ARGS=(--test-enable --test-tags "/${CHANGED//,/,/}")
+              fi
+              ;;
+            *)
+              echo "test_modules hanya menerima kosong atau all, bukan: $TEST_MODULES"
+              exit 1
+              ;;
+          esac
+          set -x
           ./odoo-bin -d test --db_host=postgres --db_user=odoo --db_password=odoo \
             --addons-path=addons,odoo/addons -i "$MODULES" \
-            --test-enable --stop-after-init --log-level=test 2>&1 | tee odoo.log
+            "${TEST_ARGS[@]}" --stop-after-init --log-level=test 2>&1 | tee odoo.log
           test "${PIPESTATUS[0]}" -eq 0
-        shell: bash
       - name: Gerbang log + jumlah modul terinstal (sinyal kedua)
         shell: bash
         run: |
