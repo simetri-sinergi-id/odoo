@@ -8,6 +8,7 @@ base_setup
 bus
 html_editor
 http_routing
+mail
 rpc
 web
 web_tour
