@@ -1,0 +1,184 @@
+name: tests
+
+on:
+  pull_request:
+    branches: ["20.0*"]
+  push:
+    branches: ["20.0"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: ruff + pylint-odoo (standar OCA 20.0)
+    runs-on: ubuntu-24.04
+    env:
+      # konfigurasi = OCA/server-tools@20.0 (template v1.49); author diganti SSI
+      RUFF_CFG: .fork/lint/ruff.toml
+      PYLINTRC: .fork/lint/pylintrc
+      PYLINTRC_MANDATORY: .fork/lint/pylintrc-mandatory
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff==0.16.8 pylint-odoo==10.0.11
+      - name: Path modul allowlist (.fork/keep.txt)
+        run: |
+          sed 's#^base$#odoo/addons/base#; t; s#^#addons/#' .fork/keep.txt \
+            | tr '\n' ' ' > /tmp/paths
+          cat /tmp/paths
+      # Lapis 1 — seluruh allowlist: error fatal saja (menggagalkan)
+      - name: ruff error fatal (E9/F63/F7/F82, seluruh allowlist)
+        run: ruff check --no-fix --isolated --select E9,F63,F7,F82 $(cat /tmp/paths)
+      # Lapis 1b — seluruh allowlist: standar OCA 20.0, dilaporkan saja (tidak menggagalkan)
+      - name: Laporan standar OCA 20.0 seluruh allowlist (informasi)
+        shell: bash
+        run: |
+          P=$(cat /tmp/paths)
+          RC=$(ruff check --no-fix --config "$RUFF_CFG" --output-format concise $P 2>/dev/null | grep -cE ':[0-9]+:[0-9]+: ' || true)
+          RF=$(ruff format --check --config "$RUFF_CFG" $P 2>/dev/null | grep -oE '^[0-9]+ files? would be reformatted' | grep -oE '^[0-9]+' || echo 0)
+          PM=$(pylint --rcfile="$PYLINTRC_MANDATORY" --output-format=parseable $P 2>/dev/null | grep -cE '\.py:[0-9]+: \[' || true)
+          {
+            echo "### Standar OCA 20.0 — seluruh allowlist (informasi, tidak menggagalkan)"
+            echo "| Pemeriksaan | Temuan |"
+            echo "|---|---|"
+            echo "| ruff check | $RC |"
+            echo "| ruff format (berkas) | $RF |"
+            echo "| pylint-odoo mandatory | $PM |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # Lapis 2 — berkas .py MILIK KITA (tidak ada di upstream) yang berubah: standar OCA 20.0 penuh (menggagalkan)
+      - name: Berkas .py milik fork yang berubah
+        run: |
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE=$(git rev-parse HEAD~1)
+          fi
+          echo "pembanding: $BASE"
+          # berkas yang ADA di upstream (.fork/upstream-commit) milik upstream — termasuk yang
+          # disunting fix(fork) — hanya kena lapis 1; gaya OCA penuh untuk berkas milik fork
+          UP=$(cat .fork/upstream-commit)
+          git diff --name-only --diff-filter=ACMR "$BASE" HEAD -- '*.py' \
+            | while read -r f; do git cat-file -e "$UP:$f" 2>/dev/null || echo "$f"; done > /tmp/changed
+          cat /tmp/changed
+      - name: ruff + pylint-odoo standar OCA 20.0 (berkas milik fork)
+        shell: bash
+        run: |
+          [ -s /tmp/changed ] || { echo "tidak ada .py milik fork yang berubah"; exit 0; }
+          F=$(cat /tmp/changed)
+          rc=0
+          ruff check --no-fix --config "$RUFF_CFG" $F || rc=1
+          ruff format --check --config "$RUFF_CFG" $F || rc=1
+          pylint --rcfile="$PYLINTRC_MANDATORY" $F || rc=1
+          pylint --rcfile="$PYLINTRC" --exit-zero $F
+          exit $rc
+
+  test:
+    name: unittest + tour
+    runs-on: ubuntu-24.04
+    container: ghcr.io/oca/oca-ci/py3.12-odoo20.0:latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: odoo
+          POSTGRES_PASSWORD: odoo
+          POSTGRES_DB: odoo
+        options: >-
+          --health-cmd pg_isready --health-interval 10s
+          --health-timeout 5s --health-retries 5
+    env:
+      PGHOST: postgres
+      PGUSER: odoo
+      PGPASSWORD: odoo
+    steps:
+      - uses: actions/checkout@v4
+      # Chrome + font disamakan dengan runbot Odoo (odoo/runbot runbot/data/dockerfile_data.xml):
+      # Chrome for Testing 139 bawaan image menggagalkan test hoot tanggal (U+202F) & lebar kolom
+      - name: Chrome 155 + font runbot
+        env:
+          CHROME_VER: 155.0.8059.84-1
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends fonts-freefont-ttf fonts-noto-cjk gsfonts xfonts-75dpi wget
+          fc-cache -f
+          wget -q -O /tmp/chrome.deb "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_${CHROME_VER}_amd64.deb"
+          apt-get install -y -qq --no-install-recommends /tmp/chrome.deb
+          google-chrome --version | grep -F "${CHROME_VER%-1}"
+      - name: Ganti Odoo bawaan image dengan checkout fork
+        run: |
+          pip install -r requirements.txt
+          # backend renderPM reportlab: requirements.txt hanya memasangnya untuk win32
+          # (di Ubuntu datang dari paket deb); dibutuhkan widget barcode base (test_render_barcode)
+          pip install rl-renderPM==4.0.3
+          pip install --no-deps -e .
+          # odoo 20.0 = namespace package (tanpa __init__.py): odoo.__file__ None,
+          # jadi cek odoo.__path__ + odoo.release dari luar checkout
+          cd /tmp && python -c "import os, odoo, odoo.release as r; root=os.path.realpath(os.environ['GITHUB_WORKSPACE']); ps=[os.path.realpath(x) for x in odoo.__path__]+[os.path.realpath(r.__file__)]; print(ps); assert all(x.startswith(root) for x in ps), 'odoo bukan dari checkout fork'"
+      - name: Instal allowlist + jalankan unittest & tour
+        run: |
+          MODULES=$(paste -sd, .fork/keep.txt)
+          ./odoo-bin -d test --db_host=postgres --db_user=odoo --db_password=odoo \
+            --addons-path=addons,odoo/addons -i "$MODULES" \
+            --test-enable --stop-after-init --log-level=test 2>&1 | tee odoo.log
+          test "${PIPESTATUS[0]}" -eq 0
+        shell: bash
+      - name: Gerbang log + jumlah modul terinstal (sinyal kedua)
+        shell: bash
+        run: |
+          ERR=$(grep -cE ' (ERROR|CRITICAL) ' odoo.log || true)
+          WANT=$(grep -c . .fork/keep.txt)
+          GOT=$(psql -d test -tAc "select count(*) from ir_module_module where state='installed'")
+          echo "ERROR/CRITICAL=$ERR installed=$GOT diminta=$WANT"
+          [ "$ERR" -eq 0 ] && [ "$GOT" -eq "$WANT" ]
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: odoo-log
+          path: odoo.log
+
+  notify:
+    name: notifikasi Telegram
+    needs: [lint, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Kirim hasil run ke Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_CODE_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.head_ref || github.ref_name }}
+          SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.parse, urllib.request
+          e = os.environ
+          ic = lambda r: {"success": "✅", "failure": "❌", "cancelled": "⚪"}.get(r, "⚠️")
+          ok = e["LINT"] == "success" and e["TEST"] == "success"
+          text = (
+              f"{'✅' if ok else '❌'} <b>CI {e['REPO']}</b>\n"
+              f"Branch: <code>{e['REF']}</code> · {e['EVENT']} · {e['ACTOR']}\n"
+              f"Commit: <code>{e['SHA'][:7]}</code>\n"
+              f"{ic(e['LINT'])} ruff + pylint-odoo (OCA 20.0)\n"
+              f"{ic(e['TEST'])} unittest + tour\n"
+              f"<a href=\"{e['RUN_URL']}\">Lihat run</a>"
+          )
+          data = urllib.parse.urlencode({"chat_id": e["TELEGRAM_CHAT_ID"], "text": text,
+                                         "parse_mode": "HTML",
+                                         "disable_web_page_preview": "true"}).encode()
+          url = f"https://api.telegram.org/bot{e['TELEGRAM_BOT_TOKEN']}/sendMessage"
+          res = json.load(urllib.request.urlopen(url, data=data, timeout=30))
+          print("ok=", res.get("ok"), "message_id=", res.get("result", {}).get("message_id"))
+          raise SystemExit(0 if res.get("ok") else 1)
+          PY
